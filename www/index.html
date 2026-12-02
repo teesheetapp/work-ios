@@ -802,7 +802,7 @@ canvas.chart{width:100%!important;height:160px!important}
 <script>
 // ══ STORAGE ══
 const LEGAL_BASE='https://teesheetapp.github.io/Fitness-Tracker/lift-log';
-const APP_VERSION='1.0.0';
+const APP_VERSION='1.0.1';
 const SUPA_URL='https://nirvqwuqmwjheilscyyi.supabase.co';
 const SUPA_KEY='eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im5pcnZxd3VxbXdqaGVpbHNjeXlpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODQ4Mzg1NDUsImV4cCI6MjEwMDQxNDU0NX0.VOJbqkw__zlKRJ1yJ7o-792QuwhI8imauGdRsOi2A4Q';
 const SUPA_HEADERS={'Content-Type':'application/json','apikey':SUPA_KEY,'Authorization':'Bearer '+SUPA_KEY,'Prefer':'resolution=merge-duplicates,return=representation'};
@@ -1554,18 +1554,25 @@ function getLastLog(exName, excludeDate){
   }return null;
 }
 
-// Most recent logged note for an exercise (any type — lift, BW, or run)
-function getLastNote(exName, excludeDate){
+// Log keys in time order: date, then 2nd/3rd workout of the day
+const keyCmp=(a,b)=>dateOf(a).localeCompare(dateOf(b))||sessionNum(a)-sessionNum(b);
+// Latest log (other than excludeKey) that has this exercise
+function lastLogWith(exName,excludeKey){
   const logs=DB.logs();
-  const dates=Object.keys(logs).sort((a,b)=>b.localeCompare(a));
-  for(const ds of dates){
-    if(ds===excludeDate)continue;
-    const ex=logs[ds].exercises?.find(e=>sameEx(e.name,exName));
-    if(ex&&ex.notes&&ex.notes.trim()){
-      const d=new Date(dateOf(ds)+'T12:00:00');
-      return {notes:ex.notes.trim(),_date:d.toLocaleDateString('en-US',{month:'short',day:'numeric'})};
-    }
-  }return null;
+  const keys=Object.keys(logs).filter(k=>k!==excludeKey&&logs[k].exercises?.some(e=>sameEx(e.name,exName))).sort(keyCmp);
+  const k=keys.pop();return k?{key:k,log:logs[k],ex:logs[k].exercises.find(e=>sameEx(e.name,exName))}:null;
+}
+// An exercise's current note: whichever was updated last, the builder's note or the last logged one.
+// Saving a workout writes the note back to the builder, so the two normally match.
+function getExNote(exName,excludeKey){
+  let tpl=null;
+  for(const w of DB.workouts()){const e=(w.exercises||[]).find(e=>sameEx(e.name,exName));if(e&&(!tpl||(e.notesAt||'')>(tpl.notesAt||'')))tpl=e;}
+  const L=lastLogWith(exName,excludeKey);
+  const fmt=t=>new Date(t).toLocaleDateString('en-US',{month:'short',day:'numeric'});
+  const lt=L?(L.log.savedAt||dateOf(L.key)+'T12:00:00'):'';
+  if(tpl&&tpl.notesAt&&(!L||tpl.notesAt>=lt))return{notes:tpl.notes||'',_date:tpl.notes?fmt(tpl.notesAt):''};
+  if(L)return{notes:(L.ex.notes||'').trim(),_date:L.ex.notes?fmt(dateOf(L.key)+'T12:00:00'):''};
+  return{notes:tpl?.notes||'',_date:''};
 }
 
 // ══ NAV ══
@@ -1989,9 +1996,9 @@ function renderLogBody(){
       });
       h+=`<div class="set-tools"><span class="lnk" onclick="addLogSet(${ei})">+ Add set</span>${ex.sets.length>1?`<span class="lnk" onclick="removeLogSet(${ei})">− Remove last set</span>`:''}<span class="set-tip">Tap S1 to mark a warm-up</span></div>`;
     }
-    const carriedNote=getLastNote(ex.name,ds);
-    const noteVal=exl?.notes||carriedNote?.notes||ex.notes||'';
-    const isCarried=!exl?.notes&&!!carriedNote?.notes;
+    const carriedNote=exl?null:getExNote(ex.name,ds);
+    const noteVal=exl?(exl.notes||''):(carriedNote.notes||ex.notes||'');
+    const isCarried=!!(carriedNote&&carriedNote.notes&&carriedNote._date);
     h+=`<div class="field mt8"><label>Notes${isCarried?` <span style="color:var(--muted);font-weight:400;text-transform:none;letter-spacing:0">· carried from ${carriedNote._date}</span>`:''}</label><textarea id="ln-${ei}" placeholder="How it felt..." oninput="queueDraft()">${esc(noteVal)}</textarea></div>
       </div></div>`;
   });
@@ -2365,6 +2372,16 @@ function saveLog(){
   if(wo.quick)logs[ds].quick=true;
   if(startedAt){logs[ds].startedAt=startedAt;logs[ds].finishedAt=prev?.finishedAt&&prev.startedAt===startedAt?prev.finishedAt:now;}
   DB.sl(logs);DB.sr(prs);
+  // Keep each exercise's note current in the builder, unless this is an older session being edited
+  const ws=DB.workouts();let wsChanged=false;
+  exercises.forEach(e=>{
+    const later=lastLogWith(e.name,ds);
+    if(later&&keyCmp(later.key,ds)>0)return;
+    ws.forEach(w=>(w.exercises||[]).forEach(te=>{
+      if(sameEx(te.name,e.name)&&((te.notes||'')!==e.notes||!te.notesAt)){te.notes=e.notes;te.notesAt=now;wsChanged=true;}
+    }));
+  });
+  if(wsChanged)DB.sw(ws);
   const log=logs[ds];
   const workDone=exercises.reduce((a,e)=>a+(e.isRun?(e.done?1:0):workSets(e.sets).filter(x=>x.done).length),0);
   const firstSave=!prev||!(prev.exercises||[]).some(e=>e.done||(e.sets||[]).some(x=>x.done));
@@ -2482,7 +2499,7 @@ function syncED(){
   EW.exercises.forEach((ex,ei)=>{
     if(ex._custom){const e=document.getElementById(`ec-${ei}`);if(e)ex.name=e.value;}
     else{const e=document.getElementById(`es-${ei}`);if(e&&e.value&&e.value!=='— Select Exercise —')ex.name=e.value;}
-    const nn=document.getElementById(`en-${ei}`);if(nn)ex.notes=nn.value;
+    const nn=document.getElementById(`en-${ei}`);if(nn){if(nn.value!==(ex.notes||''))ex.notesAt=new Date().toISOString();ex.notes=nn.value;}
     const rr=document.getElementById(`ert2-${ei}`);if(rr)ex.restTime=parseInt(rr.value)||90;
     const mm=document.getElementById(`em-${ei}`);if(mm)ex.muscle=mm.value;
     if(ex._customAlt){const e=document.getElementById(`alt-c-${ei}`);if(e)ex.altName=e.value;}
